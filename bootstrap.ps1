@@ -145,6 +145,12 @@ function Test-GitHubAuth {
 function Main {
     Write-Banner
 
+    # Windows blocks .ps1 files by default, which stops the setup.ps1 call below.
+    # Allow them for this session only; machine and user policy are untouched.
+    if ($IsWindows -or $env:OS -eq "Windows_NT") {
+        try { Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force -ErrorAction Stop } catch {}
+    }
+
     # Determine base path options
     $option1 = "C:\code"
     if ($IsWindows -or $env:OS -eq "Windows_NT") {
@@ -269,6 +275,8 @@ function Main {
          Write-Success "Workspace repository already exists at: $workspacePath"
          
          Push-Location $workspacePath
+        # git writes progress to stderr, which "Stop" turns into an exception.
+        $ErrorActionPreference = "Continue"
         try {
             $currentBranch = git rev-parse --abbrev-ref HEAD 2>$null
             
@@ -300,6 +308,7 @@ function Main {
          }
         finally {
             Pop-Location
+            $ErrorActionPreference = "Stop"
         }
     }
      else {
@@ -336,7 +345,8 @@ function Main {
     Write-Host ""
     Write-Host "  Run this command to begin:" -ForegroundColor White
     Write-Host ""
-    Write-Host "    cd `"$workspacePath`"; .\setup.ps1" -ForegroundColor Yellow
+    # Includes the policy so the line also works in a new window.
+    Write-Host "    Set-ExecutionPolicy -Scope Process Bypass -Force; cd `"$workspacePath`"; .\setup.ps1" -ForegroundColor Yellow
     Write-Host ""
 }
 
