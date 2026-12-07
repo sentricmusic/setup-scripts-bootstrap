@@ -22,12 +22,20 @@
     2. Install GitHub CLI (if needed)
     3. Authenticate with GitHub (if needed)
     4. Create the sentric/ folder structure
-     5. Clone the workspace repository
-     6. Output the command to run the full setup
+    5. Clone the workspace repository
+    6. Install Node.js LTS (via fnm) and the .NET 11 SDK (Windows, via winget)
+    7. Output the command to run the full setup
+
+    On Windows it allows scripts for this session (Process scope) and, if scripts are
+    blocked, sets the current user's execution policy to RemoteSigned so setup.ps1,
+    npm and the PowerShell profile work in new windows. Group Policy is respected.
 
 .PARAMETER BasePath
     The base directory (parent of sentric/).
     If not provided, prompts the user interactively.
+
+.PARAMETER SkipRuntimes
+    Skip installing fnm/Node.js and the .NET SDK.
 
 .EXAMPLE
     # Run from PowerShell (will prompt for location):
@@ -44,7 +52,8 @@
 #>
 
 param(
-    [string]$BasePath
+    [string]$BasePath,
+    [switch]$SkipRuntimes
 )
 
 $ErrorActionPreference = "Stop"
@@ -52,6 +61,8 @@ $ErrorActionPreference = "Stop"
 # Configuration
 $OrgName = "sentricmusic"
 $RepoName = "workspace"
+$DotNetMajor = "11"
+$DotNetWingetId = "Microsoft.DotNet.SDK.$DotNetMajor"
 
 function Write-Banner {
     Write-Host ""
@@ -103,17 +114,200 @@ function Test-CommandExists {
     $null -ne (Get-Command $Command -ErrorAction SilentlyContinue)
 }
 
+function Test-IsWindows {
+    $IsWindows -or $env:OS -eq "Windows_NT"
+}
+
+function Enable-Scripts {
+    if (-not (Test-IsWindows)) { return }
+
+    # This session: lets the bootstrap run the workspace's setup.ps1 straight away.
+    try {
+        Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force -ErrorAction Stop
+    }
+    catch {
+        Write-Warning "Could not relax the execution policy for this session: $($_.Exception.Message)"
+    }
+
+    # New windows: Windows' default (Restricted) blocks npm.ps1, setup.ps1 and the
+    # PowerShell profile that hooks in fnm. RemoteSigned for the current user is
+    # Microsoft's recommended developer setting: local scripts run, downloaded
+    # scripts must be signed. Needs no admin rights.
+    if (Test-ProfilesCanLoad) { return }
+    try {
+        Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned -Force -ErrorAction Stop
+    }
+    catch {
+        # Group Policy wins over CurrentUser; Set-ExecutionPolicy reports that as an error.
+    }
+    if (Test-ProfilesCanLoad) {
+        Write-Success "Set PowerShell execution policy to RemoteSigned for your user"
+    }
+    else {
+        Write-Warning "Your execution policy is managed by Group Policy, so scripts stay blocked in new windows. Ask IT if npm or setup.ps1 will not run."
+    }
+}
+
+function Update-SessionPath {
+    $machinePath = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
+    $userPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
+    $env:Path = $machinePath + ";" + $userPath
+}
+
+function Add-UserPathEntry {
+    param([string]$Dir)
+    $userPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
+    $entries = @($userPath -split ";" | Where-Object { $_ })
+    if ($entries -notcontains $Dir) {
+        [System.Environment]::SetEnvironmentVariable("Path", (($entries + $Dir) -join ";"), "User")
+    }
+    if (($env:Path -split ";") -notcontains $Dir) {
+        $env:Path = "$Dir;$env:Path"
+    }
+}
+
+function Install-WingetPackage {
+    param([string]$Id)
+    winget install --id $Id --exact --silent --accept-package-agreements --accept-source-agreements
+    Update-SessionPath
+}
+
+function Test-ProfilesCanLoad {
+    # The policy a new window starts with: the first one set outside this process.
+    # Undefined everywhere means Restricted on Windows client editions.
+    $persistent = Get-ExecutionPolicy -List |
+        Where-Object { $_.Scope -ne "Process" -and $_.ExecutionPolicy -ne "Undefined" } |
+        Select-Object -First 1
+    $policy = if ($persistent) { "$($persistent.ExecutionPolicy)" } else { "Restricted" }
+    $policy -in @("RemoteSigned", "Unrestricted", "Bypass")
+}
+
+function Add-FnmToPowerShellProfiles {
+    # A profile written under Restricted/AllSigned fails to load and shows an error in
+    # every new window, so only add the hook where it will actually run. node still
+    # works without it through the default alias on the user PATH.
+    if (-not (Test-ProfilesCanLoad)) {
+        Write-Warning "PowerShell profiles are blocked by your execution policy, so fnm's auto-switching (--use-on-cd) was not added."
+        return
+    }
+
+    # Covers both Windows PowerShell 5.1 and PowerShell 7 (all hosts, current user).
+    $docs = [System.Environment]::GetFolderPath("MyDocuments")
+    $profiles = @(
+        (Join-Path $docs "WindowsPowerShell\profile.ps1"),
+        (Join-Path $docs "PowerShell\profile.ps1")
+    )
+    $marker = "# fnm (added by Sentric bootstrap)"
+    $block = @(
+        "",
+        $marker,
+        "if (Get-Command fnm -ErrorAction SilentlyContinue) { fnm env --use-on-cd --shell powershell | Out-String | Invoke-Expression }"
+    ) -join [Environment]::NewLine
+
+    foreach ($profilePath in $profiles) {
+        if ((Test-Path $profilePath) -and (Select-String -Path $profilePath -Pattern "fnm env" -SimpleMatch -Quiet)) {
+            continue
+        }
+        New-Item -ItemType Directory -Path (Split-Path $profilePath) -Force | Out-Null
+        Add-Content -Path $profilePath -Value $block -Encoding utf8
+        Write-Success "Added fnm to $profilePath"
+    }
+}
+
+function Install-NodeViaFnm {
+    Write-Status "Checking for fnm (Node version manager)..."
+    if (Test-CommandExists "fnm") {
+        Write-Success "fnm is installed"
+    }
+    else {
+        Install-WingetPackage -Id "Schniz.fnm"
+        if (-not (Test-CommandExists "fnm")) {
+            Write-Warning "fnm did not install. Install it later with: winget install Schniz.fnm"
+            return
+        }
+        Write-Success "fnm installed"
+    }
+
+    # Resolve LTS to a concrete version: `fnm default lts-latest` fails in fnm 1.39
+    # ("Can't find requested version"), so install and default by version number.
+    Write-Status "Installing Node.js LTS via fnm..."
+    $ltsVersion = (@(fnm ls-remote --lts --latest) | Select-Object -Last 1) -replace '\s.*$', ''
+    if (-not $ltsVersion) {
+        Write-Warning "Could not look up the latest Node.js LTS. Try again later with: fnm install --lts"
+        return
+    }
+    fnm install $ltsVersion
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "fnm could not install Node.js $ltsVersion. Try again later with: fnm install --lts"
+        return
+    }
+    fnm default $ltsVersion
+
+    # fnm's default alias holds node.exe. Putting it on the user PATH makes node and
+    # npm available in every new terminal, even where the profile hook is not loaded.
+    $fnmDir = (fnm env --json | Out-String | ConvertFrom-Json).FNM_DIR
+    if ($fnmDir) {
+        Add-UserPathEntry -Dir (Join-Path $fnmDir "aliases\default")
+    }
+    Add-FnmToPowerShellProfiles
+
+    if (Test-CommandExists "node") {
+        Write-Success "Node.js $(node --version) is ready"
+    }
+    else {
+        Write-Warning "Node.js was installed but is not on PATH yet. Open a new terminal."
+    }
+}
+
+function Install-DotNetSdk {
+    Write-Status "Checking for .NET $DotNetMajor SDK..."
+    if ((Test-CommandExists "dotnet") -and (@(dotnet --list-sdks) -match "^$DotNetMajor\.")) {
+        Write-Success ".NET $DotNetMajor SDK is installed"
+        return
+    }
+
+    Install-WingetPackage -Id $DotNetWingetId
+    if ((Test-CommandExists "dotnet") -and (@(dotnet --list-sdks) -match "^$DotNetMajor\.")) {
+        Write-Success ".NET $DotNetMajor SDK installed"
+    }
+    else {
+        Write-Warning ".NET $DotNetMajor SDK did not install. Install it later with: winget install $DotNetWingetId"
+    }
+}
+
+function Install-Runtimes {
+    # winget, fnm and dotnet write progress to stderr. Under "Stop", Windows PowerShell
+    # 5.1 turns that into a terminating error, so let native output through here.
+    $ErrorActionPreference = "Continue"
+
+    if (-not (Test-IsWindows)) {
+        Write-Warning "Skipping Node.js and .NET: on macOS/Linux use bootstrap.sh, which installs them."
+        return
+    }
+    if (-not (Test-CommandExists "winget")) {
+        Write-Warning "winget is not available, so Node.js and .NET were not installed."
+        return
+    }
+
+    # A failed runtime install should not undo a successful bootstrap.
+    foreach ($step in @("Install-NodeViaFnm", "Install-DotNetSdk")) {
+        try {
+            & $step
+        }
+        catch {
+            Write-Warning "$step failed: $($_.Exception.Message)"
+        }
+        Write-Host ""
+    }
+}
+
 function Install-GitHubCLI {
     Write-Status "Installing GitHub CLI..."
 
-    if ($IsWindows -or $env:OS -eq "Windows_NT") {
+    if (Test-IsWindows) {
         if (Test-CommandExists "winget") {
             winget install GitHub.cli --accept-package-agreements --accept-source-agreements
-
-            # Refresh PATH
-            $machinePath = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
-            $userPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
-            $env:Path = $machinePath + ";" + $userPath
+            Update-SessionPath
         }
         else {
             Write-ErrorMsg "winget is not available. Please install GitHub CLI manually from https://cli.github.com/"
@@ -144,6 +338,7 @@ function Test-GitHubAuth {
 
 function Main {
     Write-Banner
+    Enable-Scripts
 
     # Determine base path options
     $option1 = "C:\code"
@@ -269,6 +464,8 @@ function Main {
          Write-Success "Workspace repository already exists at: $workspacePath"
          
          Push-Location $workspacePath
+        # git writes progress to stderr; under "Stop" that would abort the update.
+        $ErrorActionPreference = "Continue"
         try {
             $currentBranch = git rev-parse --abbrev-ref HEAD 2>$null
             
@@ -300,6 +497,7 @@ function Main {
          }
         finally {
             Pop-Location
+            $ErrorActionPreference = "Stop"
         }
     }
      else {
@@ -314,6 +512,15 @@ function Main {
              exit 1
          }
      }
+
+    # Step 5: Language runtimes
+    Write-Host ""
+    if ($SkipRuntimes) {
+        Write-Warning "Skipping Node.js and .NET (-SkipRuntimes)"
+    }
+    else {
+        Install-Runtimes
+    }
 
     # Done - show next steps
     Write-Host ""
@@ -334,9 +541,17 @@ function Main {
         Pop-Location
     }
     Write-Host ""
-    Write-Host "  Run this command to begin:" -ForegroundColor White
+    Write-Host "  Next, copy and run this (works in this window or a new one):" -ForegroundColor White
     Write-Host ""
-    Write-Host "    cd `"$workspacePath`"; .\setup.ps1" -ForegroundColor Yellow
+    if (Test-IsWindows) {
+        # The Process-scope policy only lasts for this window, so include it in the line.
+        Write-Host "    Set-ExecutionPolicy -Scope Process Bypass -Force; cd `"$workspacePath`"; .\setup.ps1" -ForegroundColor Yellow
+    }
+    else {
+        Write-Host "    cd `"$workspacePath`"; ./setup.ps1" -ForegroundColor Yellow
+    }
+    Write-Host ""
+    Write-Host "  Terminals that were already open will not see node or dotnet until you reopen them." -ForegroundColor DarkGray
     Write-Host ""
 }
 

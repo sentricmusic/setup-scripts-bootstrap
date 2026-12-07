@@ -21,13 +21,15 @@
 # 3. Authenticate with GitHub (if needed)
 # 4. Create the sentric/ folder structure
 # 5. Clone the workspace repository
-# 6. Output the command to run the full setup
+# 6. Install Node.js LTS (via fnm) and the .NET 11 SDK
+# 7. Output the command to run the full setup
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/sentricmusic/setup-scripts-bootstrap/main/bootstrap.sh | bash
 #
 # Options:
 #   --base-path PATH    The base directory (parent of sentric/)
+#   --skip-runtimes     Skip installing fnm/Node.js and the .NET SDK
 #
 
 set -e
@@ -36,6 +38,10 @@ set -e
 ORG_NAME="sentricmusic"
 REPO_NAME="workspace"
 BASE_PATH=""
+SKIP_RUNTIMES=0
+DOTNET_MAJOR="11"
+DOTNET_INSTALL_DIR="$HOME/.dotnet"
+FNM_INSTALL_DIR="$HOME/.local/share/fnm"
 
 # Colors
 RED='\033[0;31m'
@@ -125,12 +131,142 @@ check_github_auth() {
     gh auth status >/dev/null 2>&1
 }
 
+# The rc file of the user's login shell (the shell they will open next, not this one).
+shell_rc_file() {
+    case "$(basename "${SHELL:-bash}")" in
+        zsh) echo "$HOME/.zshrc" ;;
+        *)   echo "$HOME/.bashrc" ;;
+    esac
+}
+
+login_shell_name() {
+    case "$(basename "${SHELL:-bash}")" in
+        zsh) echo "zsh" ;;
+        *)   echo "bash" ;;
+    esac
+}
+
+# Append a block to the rc file once, keyed on a marker line.
+append_rc_block() {
+    local marker="$1"
+    local block="$2"
+    local rc
+    rc="$(shell_rc_file)"
+    if [ -f "$rc" ] && grep -qF "$marker" "$rc"; then
+        return 0
+    fi
+    printf '\n%s\n%s\n' "$marker" "$block" >> "$rc"
+    write_success "Updated $rc"
+}
+
+install_node_via_fnm() {
+    write_status "Checking for fnm (Node version manager)..."
+    if [ -d "$FNM_INSTALL_DIR" ]; then
+        export PATH="$FNM_INSTALL_DIR:$PATH"
+    fi
+
+    if command_exists fnm; then
+        write_success "fnm is installed"
+    else
+        if [[ "$OSTYPE" == "darwin"* ]]; then
+            if ! command_exists brew; then
+                write_warning "Homebrew is not available, so fnm was not installed."
+                return 1
+            fi
+            brew install fnm || return 1
+        else
+            curl -fsSL https://fnm.vercel.app/install | bash -s -- --install-dir "$FNM_INSTALL_DIR" --skip-shell || return 1
+            export PATH="$FNM_INSTALL_DIR:$PATH"
+        fi
+        if ! command_exists fnm; then
+            write_warning "fnm did not install."
+            return 1
+        fi
+        write_success "fnm installed"
+    fi
+
+    eval "$(fnm env --shell bash)"
+
+    # Resolve LTS to a concrete version: `fnm default lts-latest` fails in fnm 1.39
+    # ("Can't find requested version"), so install and default by version number.
+    write_status "Installing Node.js LTS via fnm..."
+    local lts_version
+    lts_version="$(fnm ls-remote --lts --latest | tail -n 1 | awk '{print $1}')"
+    if [ -z "$lts_version" ]; then
+        write_warning "Could not look up the latest Node.js LTS."
+        return 1
+    fi
+    fnm install "$lts_version" || return 1
+    fnm default "$lts_version" || return 1
+
+    local shell_name
+    shell_name="$(login_shell_name)"
+    append_rc_block "# fnm (added by Sentric bootstrap)" \
+"if [ -d \"$FNM_INSTALL_DIR\" ]; then export PATH=\"$FNM_INSTALL_DIR:\$PATH\"; fi
+if command -v fnm >/dev/null 2>&1; then eval \"\$(fnm env --use-on-cd --shell $shell_name)\"; fi"
+
+    fnm use default >/dev/null 2>&1 || true
+    if command_exists node; then
+        write_success "Node.js $(node --version) is ready"
+    else
+        write_warning "Node.js was installed but is not on PATH yet. Open a new terminal."
+    fi
+}
+
+has_dotnet_sdk() {
+    command_exists dotnet && dotnet --list-sdks 2>/dev/null | grep -q "^${DOTNET_MAJOR}\."
+}
+
+install_dotnet_sdk() {
+    write_status "Checking for .NET $DOTNET_MAJOR SDK..."
+    if [ -x "$DOTNET_INSTALL_DIR/dotnet" ]; then
+        export DOTNET_ROOT="$DOTNET_INSTALL_DIR"
+        export PATH="$DOTNET_INSTALL_DIR:$DOTNET_INSTALL_DIR/tools:$PATH"
+    fi
+    if has_dotnet_sdk; then
+        write_success ".NET $DOTNET_MAJOR SDK is installed"
+        return 0
+    fi
+
+    # Microsoft's official installer: per-user, no sudo, same on macOS and Linux.
+    local installer
+    installer="$(mktemp)"
+    curl -fsSL https://dot.net/v1/dotnet-install.sh -o "$installer" || return 1
+    bash "$installer" --channel "${DOTNET_MAJOR}.0" --install-dir "$DOTNET_INSTALL_DIR" || { rm -f "$installer"; return 1; }
+    rm -f "$installer"
+
+    export DOTNET_ROOT="$DOTNET_INSTALL_DIR"
+    export PATH="$DOTNET_INSTALL_DIR:$DOTNET_INSTALL_DIR/tools:$PATH"
+    append_rc_block "# .NET SDK (added by Sentric bootstrap)" \
+"export DOTNET_ROOT=\"$DOTNET_INSTALL_DIR\"
+export PATH=\"$DOTNET_INSTALL_DIR:$DOTNET_INSTALL_DIR/tools:\$PATH\""
+
+    if has_dotnet_sdk; then
+        write_success ".NET $DOTNET_MAJOR SDK installed"
+    else
+        write_warning ".NET $DOTNET_MAJOR SDK did not install (on Linux it may need libicu)."
+        return 1
+    fi
+}
+
+install_runtimes() {
+    # A failed runtime install should not undo a successful bootstrap.
+    install_node_via_fnm || write_warning "Node.js was not installed. See https://github.com/Schniz/fnm"
+    echo ""
+    install_dotnet_sdk || write_warning ".NET $DOTNET_MAJOR SDK was not installed. See https://dot.net"
+    echo ""
+}
+
 parse_args() {
     while [[ $# -gt 0 ]]; do
         case $1 in
             --base-path)
                 BASE_PATH="$2"
                 shift 2
+                ;;
+            --skip-runtimes)
+                SKIP_RUNTIMES=1
+                shift
                 ;;
             *)
                 shift
@@ -290,7 +426,15 @@ main() {
             exit 1
         fi
     fi
-    
+
+    # Step 5: Language runtimes
+    echo ""
+    if [ "$SKIP_RUNTIMES" -eq 1 ]; then
+        write_warning "Skipping Node.js and .NET (--skip-runtimes)"
+    else
+        install_runtimes
+    fi
+
     # Done - show next steps
     echo ""
     echo -e "${GREEN}+======================================================+${NC}"
@@ -304,7 +448,7 @@ main() {
     echo ""
     (cd "$workspacePath" && bash setup.sh --list)
     echo ""
-    echo -e "  ${WHITE}Run this command to begin:${NC}"
+    echo -e "  ${WHITE}Next, open a new terminal (so node and dotnet are on PATH) and run:${NC}"
     echo ""
     echo -e "    ${YELLOW}cd \"$workspacePath\" && ./setup.sh${NC}"
     echo ""
