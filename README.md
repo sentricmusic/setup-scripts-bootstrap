@@ -25,16 +25,7 @@ The bootstrap script will:
 3. **Authenticate with GitHub** - opens browser for secure login
 4. **Create directory structure** - sets up `<base>/sentric/` folder
 5. **Clone the workspace repository** - to `<base>/workspace`
-6. **Install language runtimes** - if not already installed (skip with `-SkipRuntimes` / `--skip-runtimes`):
-   - **Node.js LTS via [fnm](https://github.com/Schniz/fnm)** - and hooks fnm into your shell profile
-   - **.NET 11 SDK** - winget on Windows, Microsoft's `dotnet-install.sh` into `~/.dotnet` on macOS/Linux
-7. **Output the setup command** - run it to complete environment setup
-
-On Windows, if scripts are blocked (the Windows default), the bootstrap sets your **user**
-execution policy to `RemoteSigned` (`Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`,
-no admin needed). Without it, `npm`, the workspace's `setup.ps1` and your PowerShell profile
-cannot run. Local scripts then run; downloaded scripts must be signed. A policy set by Group
-Policy is left alone.
+6. **Output the setup command** - run it to complete environment setup
 
 ## What Happens Next (The Setup Wizard)
 
@@ -90,26 +81,15 @@ chmod +x bootstrap.sh
 
 ### "Cannot be loaded because running scripts is disabled"
 
-The bootstrap sets `RemoteSigned` for your user, so this should only appear before your
-first run, or if Group Policy manages your execution policy. Check with:
+The bootstrap allows scripts for its own PowerShell session. In a new window, allow them
+for that window before running `setup.ps1` (the bootstrap prints this line at the end):
 
 ```powershell
-Get-ExecutionPolicy -List
+Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process -Force
 ```
 
-If `MachinePolicy` or `UserPolicy` shows a value, Group Policy sets it and you will need IT
-to change it. Until then you can allow scripts for a single window:
-
-```powershell
-Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process
-```
-
-### `node` not found after the bootstrap
-
-Open a new terminal. On Windows, `node` is on your user PATH through fnm's default alias, so
-it works even when your profile does not load. If `npm` says "running scripts is disabled",
-see the execution-policy section above. On macOS/Linux, the fnm hook is added to
-`~/.zshrc` or `~/.bashrc`, so make sure your terminal loads that file.
+If that has no effect, `Get-ExecutionPolicy -List` will show a `MachinePolicy` or
+`UserPolicy` value set by Group Policy; ask IT.
 
 ### Authentication Issues
 
