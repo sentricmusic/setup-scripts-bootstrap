@@ -24,7 +24,7 @@ The bootstrap script will:
 2. **Install GitHub CLI** - if not already installed
 3. **Authenticate with GitHub** - opens browser for secure login
 4. **Create directory structure** - sets up `<base>/sentric/` folder
-5. **Clone the platform repository** - to `<base>/sentric/platform`
+5. **Clone the workspace repository** - to `<base>/workspace`
 6. **Output the setup command** - run it to complete environment setup
 
 ## What Happens Next (The Setup Wizard)
@@ -81,11 +81,15 @@ chmod +x bootstrap.sh
 
 ### "Cannot be loaded because running scripts is disabled"
 
-On Windows, you may need to enable script execution:
+The bootstrap allows scripts for its own PowerShell session. In a new window, allow them
+for that window before running `setup.ps1` (the bootstrap prints this line at the end):
 
 ```powershell
-Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
+Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process -Force
 ```
+
+If that has no effect, `Get-ExecutionPolicy -List` will show a `MachinePolicy` or
+`UserPolicy` value set by Group Policy; ask IT.
 
 ### Authentication Issues
 
